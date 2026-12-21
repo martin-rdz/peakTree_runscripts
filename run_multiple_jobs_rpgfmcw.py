@@ -55,14 +55,21 @@ def run_peakTree(filename):
     dt_rolled = peakTree.map_over_dataset_nested_args(
         dt_input, peakTree.roll_velocity_dataset, {'roll_velocity': 4})
 
-    # trained preprocessing (training.ipynb): 3 x 3 time x range average, then
+    # trained preprocessing (PEAKO training per chirp on 2026-11-08, P03 chirp
+    # program, scored on the averaged spectrum): no time x range average, then
     # smoothing along doppler in the log domain (see help(peakTree.smooth_doppler))
+    #   chirp1: 95 spectra, 93.6 %;  chirp2: 96 spectra, 95.3 %
+    #   chirp3: only single-peak spectra marked, not trainable -> chirp2 values
     preprocessing = {
-        't_avg': 1, 'h_avg': 1,  # neighbours on each side -> windows of 2*n+1
-        'smooth': dict(kernel='savgol', window=11, polyorder=2, domain='log', fill=1.0),
+        't_avg': 0, 'h_avg': 0,  # neighbours on each side -> windows of 2*n+1
+        'smooth': dict(kernel='savgol', window=5, polyorder=2, domain='log', fill=1.0),
     }
     noise_factor = 0.3
-    peak_finding_params = {'width_thres': 0.0, 'prom_thres': 0.2}
+    # prominence threshold per chirp (nested dict, one entry per chirp node)
+    peak_finding_params = {
+        'chirp1': {'width_thres': 0.0, 'prom_thres': 1.0},
+        'chirp2': {'width_thres': 0.0, 'prom_thres': 0.5},
+        'chirp3': {'width_thres': 0.0, 'prom_thres': 0.5}}
 
     def smoothing(ds, config):
         # average Z, Zcx and the noise levels the same way (linear, noise
