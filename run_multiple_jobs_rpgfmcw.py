@@ -1,8 +1,11 @@
 
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures.process import BrokenProcessPool
+import csv
 import os
 import re
+import resource
 import time
 from datetime import datetime, timezone
 import traceback
@@ -19,6 +22,12 @@ import sys
 import peakTree
 
 
+def peak_rss_gib():
+    """peak resident memory of this (worker) process in GiB"""
+    # ru_maxrss is in KiB on Linux
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+
+
 def run_peakTree(filename):
     """process one file
 
@@ -28,6 +37,7 @@ def run_peakTree(filename):
     """
 
     start = time.perf_counter()
+    started = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%S}"
     print(f"Starting job {filename} (PID={os.getpid()})")
     # DataTree with one node per chirp (chirp1, chirp2, ...), each a Dataset
     # with Z, Zcx, noise on its own range and doppler grid
@@ -45,6 +55,8 @@ def run_peakTree(filename):
             "pid": os.getpid(),
             "seconds": time.perf_counter() - start,
             "skipped": True,
+            "start": started,
+            "max_rss_gib": peak_rss_gib(),
         }
 
     # All per-chirp steps are mapped with map_over_dataset_nested_args. A
@@ -166,6 +178,8 @@ def run_peakTree(filename):
         "pid": os.getpid(),
         "seconds": elapsed,
         "skipped": False,
+        "start": started,
+        "max_rss_gib": peak_rss_gib(),
     }
 
 def filterfunc(path, firstdate, lastdate):
@@ -177,6 +191,69 @@ def filterfunc(path, firstdate, lastdate):
         return True
     else:
         return False
+
+# the part on restarting tasks can live on top level
+def write_result(info):
+    writer.writerow({
+        "filename": info["filename"],
+        "seconds": f"{info['seconds']:.6f}",
+        "pid": info["pid"],
+        "success": info["success"],
+        "skipped": info.get("skipped", False),
+        "start": info.get("start", ""),
+        "max_rss_gib": f"{info.get('max_rss_gib', -1):.2f}",
+        "attempts": attempts[info["filename"]],
+        "error": info.get("error", ""),
+    })
+    csv_file.flush()
+
+def failed(filename, error):
+    return {"filename": filename, "pid": -1, "seconds": -1,
+            "success": False, "skipped": False, "error": error}
+
+def run_pool(batch, n_workers):
+    """run the jobs of batch, return the set of finished jobs"""
+    finished = set()
+    # max_tasks_per_child=1: a fresh process per job. Long-lived workers keep
+    # the peak RSS of their largest job (the allocator rarely returns freed
+    # memory to the OS), so memory would ratchet up over many jobs.
+    with ProcessPoolExecutor(max_workers=n_workers, max_tasks_per_child=1) as executor:
+        # Submit all jobs. The executor only runs n_workers at once.
+        jobs = {}
+        for j in batch:
+            print('submit', j)
+            jobs[executor.submit(run_peakTree, j)] = j
+
+        # Results are handled as each job finishes, not submission order.
+        not_done = set(jobs)
+        while not_done:
+            # jobs handed to a worker (at most max_workers + 1) before waiting
+            running = {f for f in not_done if f.running()}
+            done, not_done = wait(not_done, return_when=FIRST_COMPLETED)
+            for future in done:
+                filename = jobs[future]
+                print('return from ', filename)
+                try:
+                    result = future.result()
+                    result['success'] = True
+                    print(f"Result received from job: {result}")
+                except BrokenProcessPool as exc:
+                    if future not in running and len(batch) > 1:
+                        continue  # never started, rerun in the new pool
+                    attempts[filename] += 1
+                    print(f"Worker died while running {filename} "
+                          f"(attempt {attempts[filename]}): {exc}")
+                    if attempts[filename] < max_attempts:
+                        continue  # rerun in the new pool
+                    result = failed(filename, f"BrokenProcessPool after "
+                                              f"{attempts[filename]} attempts: {exc}")
+                except Exception as exc:
+                    print(f"A job failed: {exc}")
+                    print(traceback.format_exc())
+                    result = failed(filename, f"{type(exc).__name__}: {exc}")
+                write_result(result)
+                finished.add(filename)
+    return finished
 
 
 if __name__ == "__main__":
@@ -214,56 +291,54 @@ if __name__ == "__main__":
 
     #print(max_workers)
 
-    jobs = {}
-    # max_tasks_per_child=1: a fresh process per job. Long-lived workers keep
-    # the peak RSS of their largest job (the allocator rarely returns freed
-    # memory to the OS), so memory would ratchet up over many jobs.
-    with ProcessPoolExecutor(max_workers=max_workers, max_tasks_per_child=1) as executor:
-        # Submit all jobs. The executor only runs max_workers at once.
-        #futures = [executor.submit(do_work, filen) for filen in files]
-        for j in jobs_list:
-            print('submit', j)
-            future = executor.submit(run_peakTree, j)
-            jobs[future] = {
-                'filename': str(j)
-            }
+    # A worker that dies (e.g. killed by the OOM killer) breaks the whole
+    # pool: all unfinished jobs then fail with BrokenProcessPool. In that case
+    # a new pool is started for the jobs that did not finish. The jobs that
+    # were running when the pool broke count a failed attempt and are rerun
+    # one by one, each in a pool of its own, so a file that kills its worker
+    # cannot take other jobs down with it.
+    #
+    # max_attempts: per job. How often a single job may be running when its
+    #   worker dies before that job is given up (recorded as failed).
+    # max_restarts: for the whole run. How often the multi-worker pool may
+    #   break and be restarted in total, whichever jobs were involved; if
+    #   exceeded, all remaining jobs are recorded as "not run". A safety stop
+    #   for a machine that keeps running out of memory.
+    max_attempts = 2
+    max_restarts = 20
+    attempts = {j: 0 for j in jobs_list}
+    pending = list(jobs_list)
+    n_restarts = 0
 
-        # Results are handled as each job finishes, not submission order.
-        results = []
-        for future in as_completed(jobs):
-            print('return from ', jobs[future])
-            filename = jobs[future]['filename']
-            try:
-                result = future.result()
-                result['success'] = True
-                print(f"Result received from job: {result}")
-            except Exception as exc:
-                print(f"A job failed: {exc}")
-                print(traceback.format_exc())
-                result = {
-                    "filename": filename,
-                    "pid": -1,
-                    "seconds": -1,
-                    "success": False,
-                    "skipped": False,
-                }
-            results.append(result)
-                
-    import csv
-
+    # the CSV is written row by row, so the results survive a crash
     fname_writer = f"job_timings_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}.csv"
-    with open(fname_writer, "w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(
-            csv_file,
-            fieldnames=["filename", "seconds", "pid", "success", "skipped"],
-        )
-        writer.writeheader()
+    csv_file = open(fname_writer, "w", newline="", encoding="utf-8")
+    writer = csv.DictWriter(
+        csv_file,
+        fieldnames=["filename", "seconds", "pid", "success", "skipped",
+                    "start", "max_rss_gib", "attempts", "error"],
+    )
+    writer.writeheader()
 
-        for info in results:
-            writer.writerow({
-                "filename": info["filename"],
-                "seconds": f"{info['seconds']:.6f}",
-                "pid": info["pid"],
-                "success": info["success"],
-                "skipped": info.get("skipped", False),
-            })
+
+    while pending:
+        retry = [j for j in pending if attempts[j] > 0]
+        if retry:
+            # running when a worker died: one by one, each in its own pool
+            finished = set()
+            for j in retry:
+                finished |= run_pool([j], 1)
+            pending = [j for j in pending if j not in finished]
+            continue
+        finished = run_pool(pending, max_workers)
+        pending = [j for j in pending if j not in finished]
+        if pending:
+            n_restarts += 1
+            print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%S} process pool "
+                  f"broke, restart {n_restarts}/{max_restarts} with "
+                  f"{len(pending)} remaining jobs")
+            if n_restarts > max_restarts:
+                for j in pending:
+                    write_result(failed(j, "not run: too many pool restarts"))
+                break
+    csv_file.close()
