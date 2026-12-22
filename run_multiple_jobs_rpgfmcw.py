@@ -121,7 +121,6 @@ def run_peakTree(filename):
             np.full(dt_rect[child].sizes['range'], i + 1, dtype='int16'), dims='range',
             attrs={'long_name': 'Chirp number of the range gate (see coordinate chirp)'}))
         for i, child in enumerate(dt_rect.keys())], dim='range')
-    ds_rect.attrs['title'] = 'peakTree RPG FMCW94'
     # radar settings (scalars per chirp node) along a chirp dimension
     ds_rect = ds_rect.merge(xr.concat(
         [dt_input[child].to_dataset()[list(peakTree.RADAR_PARAMS)] for child in dt_input.keys()],
@@ -133,40 +132,11 @@ def run_peakTree(filename):
     ds_rect['LDR'] = xr.where(
         ds_rect['Zcx_M0'] < 10**(-49/10), -999, ds_rect['Zcx_M0'] / ds_rect['Z_M0'])
 
+    # adds timestamp, int16/quantization/compression encoding
     dt = ds_rect.time.values[0].astype('datetime64[us]').astype('O')
-    basepath = Path(f"/data/level1b/peakTree_rev/{dt:%Y}/{dt:%Y%m%d}")
-    basepath.mkdir(exist_ok=True, parents=True)
-    # integers: values fit int16 (bounds <= nfft, ids < 15, fill -999)
-    # (only the time dependent ones, the radar settings stay as they are)
-    for name, v in ds_rect.data_vars.items():
-        if v.dtype.kind == 'i' and 'time' in v.dims:
-            ds_rect[name] = v.astype('int16')
-
-    encoding = {}
-    for name, v in ds_rect.data_vars.items():
-        encoding[name] = {
-            "_FillValue": -999,
-            "zlib": True,
-            "complevel": 5,
-            "shuffle": True,
-        }
-        if name == 'range_chirp':
-            # never missing -> no _FillValue, stays an integer when read
-            del encoding[name]["_FillValue"]
-        if v.dtype.kind == 'b':
-            # -999 cast to bool is True -> _FillValue=1 would mark every
-            # True as missing in readers other than xarray
-            del encoding[name]["_FillValue"]
-        if v.dtype.kind == 'f' and 'time' in v.dims:
-            # lossy: keep 4 significant digits (max rel. error 5e-4), the
-            # zeroed low bits compress much better; still plain netCDF4
-            encoding[name].update(
-                quantize_mode="GranularBitRound", significant_digits=4)
-    outfile =basepath / f'{dt:%Y%m%d_%H%M%S}_rpgfmcw94_peakTree.nc4'
-    ds_rect.to_netcdf(
-        path= outfile,
-        format="NETCDF4", engine="netcdf4", encoding=encoding,
-    )
+    outfile = peakTree.store_to_netcdf(
+        ds_rect, f"/data/level1b/peakTree_rev/{dt:%Y}/{dt:%Y%m%d}",
+        system_name='rpgfmcw94', title='peakTree RPG FMCW94')
     print(f"Finished job {filename} > {outfile} (PID={os.getpid()})")
     ds_rect.close()
     del ds_rect

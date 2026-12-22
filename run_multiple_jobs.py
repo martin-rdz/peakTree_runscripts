@@ -100,7 +100,6 @@ def run_peakTree(filename):
     )
     # global attributes of the znc file incl. prf, nfft, nave
     ds_rect.attrs.update(ds_input.attrs)
-    ds_rect.attrs['title'] = 'peakTree MIRA'
     # radar settings (scalars): nfft, nyquist_velocity, ...
     for v in peakTree.RADAR_PARAMS:
         ds_rect[v] = ds_input[v].load()
@@ -110,49 +109,12 @@ def run_peakTree(filename):
 
     ds_rect['LDR'] = xr.where(
         ds_rect['Zcx_M0'] < 10**(-49/10), -999, ds_rect['Zcx_M0'] / ds_rect['Z_M0'])
-    # time as unix timestamp; float64 keeps the microseconds. units 's' instead
-    # of 'seconds since 1970-01-01' so that xarray does not decode it again
-    ds_rect['timestamp'] = xr.DataArray(
-        ds_rect['time'].values.astype('datetime64[us]').astype('int64') / 1e6,
-        dims='time',
-        attrs={'long_name': 'Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)',
-               'units': 's'})
 
+    # adds timestamp, int16/quantization/compression encoding
     dt = ds_rect.time.values[0].astype('datetime64[us]').astype('O')
-    basepath = Path(f"/data/level1b/peakTree_rev/{dt:%Y}/{dt:%Y%m%d}")
-    basepath.mkdir(exist_ok=True, parents=True)
-    # integers: values fit int16 (bounds <= nfft, ids < 15, fill -999)
-    # (only the time dependent ones, the radar settings stay as they are)
-    for name, v in ds_rect.data_vars.items():
-        if v.dtype.kind == 'i' and 'time' in v.dims:
-            ds_rect[name] = v.astype('int16')
-
-    encoding = {}
-    for name, v in ds_rect.data_vars.items():
-        encoding[name] = {
-            "_FillValue": -999,
-            "zlib": True,
-            "complevel": 5,
-            "shuffle": True,
-        }
-        if v.dtype.kind == 'b':
-            # -999 cast to bool is True -> _FillValue=1 would mark every
-            # True as missing in readers other than xarray
-            del encoding[name]["_FillValue"]
-        if name == 'timestamp':
-            # never missing, and must not be quantized
-            del encoding[name]["_FillValue"]
-            continue
-        if v.dtype.kind == 'f' and 'time' in v.dims:
-            # lossy: keep 4 significant digits (max rel. error 5e-4), the
-            # zeroed low bits compress much better; still plain netCDF4
-            encoding[name].update(
-                quantize_mode="GranularBitRound", significant_digits=4)
-    outfile =basepath / f'{dt:%Y%m%d_%H%M%S}_mira_peakTree.nc4'
-    ds_rect.to_netcdf(
-        path= outfile,
-        format="NETCDF4", engine="netcdf4", encoding=encoding,
-    )
+    outfile = peakTree.store_to_netcdf(
+        ds_rect, f"/data/level1b/peakTree_rev/{dt:%Y}/{dt:%Y%m%d}",
+        system_name='mira', title='peakTree MIRA')
     print(f"Finished job {filename} > {outfile} (PID={os.getpid()})")
     ds_rect.close()
     del ds_rect
